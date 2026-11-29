@@ -874,6 +874,8 @@ struct M68KTranslationUnit *M68K_VerifyUnit(struct M68KTranslationUnit *unit)
         if (fp == unit->mt_Fingerprint)
         {
             crc = CalcCRC32((void *)(uintptr_t)unit->mt_M68kLow, (void*)(uintptr_t)unit->mt_M68kHigh);
+            __m68k_state->ST_VERIFY++; __m68k_state->ST_VBYTES += unit->mt_M68kHigh - unit->mt_M68kLow; __m68k_state->ST_VKB = __m68k_state->ST_VBYTES >> 10;
+            if (crc != unit->mt_CRC32) __m68k_state->ST_VFAIL++;
         }
 
         /* In case of FP or CRC mismatch, remove the unit and reclaim memory */
@@ -996,6 +998,7 @@ struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t *m68kcodeptr)
                 // Fush the unit from LRU cache in case it was there
                 struct M68KTranslationUnit *u = ptr;
                 LRU_InvalidateByM68kAddress(u->mt_M68kAddress);
+                __m68k_state->ST_EVICT++;
 
                 if (debug > 0)
                 {    

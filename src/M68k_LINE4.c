@@ -2453,6 +2453,12 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
             case 0x0ec: /* JITCMISS */
                 EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, JIT_CACHE_MISS)));
                 break;
+            case 0x0f0: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_EVICT))); break;
+            case 0x0f1: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_BUMP))); break;
+            case 0x0f2: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_VERIFY))); break;
+            case 0x0f3: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_VKB))); break;
+            case 0x0f4: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_VFAIL))); break;
+            case 0x0f5: EMIT(ctx, ldr_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, ST_LOOPS))); break;
             case 0x0ed: /* DBGCTRL */
             {
                 uint8_t tmp2 = RA_AllocARMRegister(ctx);

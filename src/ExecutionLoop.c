@@ -677,6 +677,7 @@ void JITLoop()
             in the "dumpster" along old code portions from previous "cache flush EPOCH"
             based on the PC value
         */
+        ctx->ST_LOOPS++;
         ARMCode = (void*)FindUnitQuick(lru, cache, ctx);
 
         /* Unit does not exists? It was neither found nor recycled. Translate! */
