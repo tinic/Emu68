@@ -233,7 +233,7 @@ uint8_t reg_Load96;
 uint8_t reg_Save96;
 uint32_t val_FPIAR;
 
-void EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup)
+static void EMIT_SyncContext(struct TranslatorContext *ctx, uint32_t insn_fixup)
 {
 #if EMU68_INSN_COUNTER
     EMIT(ctx, mov_simd_to_reg(0, CTX_INSN_COUNT));
@@ -263,8 +263,60 @@ void EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup)
             mov_reg_to_simd(REG_FPIAR, 0)
         );
     }
+}
+
+void EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup)
+{
+    EMIT_SyncContext(ctx, insn_fixup);
 
     EMIT(ctx, bx_lr());
+}
+
+/*
+    Leave the unit with the m68k context in sync and PC set to target, an address known at
+    the translation time. Instead of going back to the main loop, the code branches directly
+    to the unit linked in the chain slot. This is done only if the link was made in current
+    chain epoch, no interrupt is pending and the break of JIT loop was not requested (x12
+    cleared). Otherwise the code returns to the main loop with address of the slot in x12,
+    so that the main loop can link the slot with the unit it executes next.
+*/
+static void EMIT_ChainJump(struct TranslatorContext *ctx, uint16_t *target)
+{
+    /* Odd address is never executed and it could put the end of unit marker into the slot */
+    if ((uintptr_t)target & 1)
+    {
+        EMIT(ctx, bx_lr());
+        return;
+    }
+
+    EMIT(ctx,
+        cbz_64(12, 11),
+        ldr64_pcrel(0, 11),
+        ldr64_pcrel(1, 12),
+        mov_simd_to_reg(2, CTX_POINTER),
+        ldr64_offset(2, 3, __builtin_offsetof(struct M68KState, JIT_CHAIN_EPOCH)),
+        ldr64_offset(2, 2, __builtin_offsetof(struct M68KState, INT64)),
+        cmp64_reg(1, 3, LSL, 0),
+        ccmp64_reg(2, 31, 0, A64_CC_EQ),
+        b_cc(A64_CC_NE, 2),
+        br(0),
+        adr(12, 8),
+        bx_lr()
+    );
+
+    struct ChainSlot *slot = (struct ChainSlot *)ctx->tc_CodePtr;
+
+    EMIT(ctx, 0, 0, 0, 0, 0);
+
+    slot->cs_ARMEntry = 0;
+    slot->cs_Epoch = CHAIN_EPOCH_NONE;
+    slot->cs_M68kAddress = (uint32_t)(uintptr_t)target;
+}
+
+void EMIT_ChainedExit(struct TranslatorContext *ctx, uint32_t insn_fixup, uint16_t *target)
+{
+    EMIT_SyncContext(ctx, insn_fixup);
+    EMIT_ChainJump(ctx, target);
 }
 
 uint16_t * m68k_entry_point;
@@ -586,7 +638,11 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
         EMIT(&ctx, cbz_64(tmp2, ctx.tc_CodeStart - tmpptr));
     }
     
-    EMIT(&ctx, bx_lr());
+    /* If translation has not stopped at a jump to unknown location, the unit ends at known address */
+    if (break_loop || inner_loop)
+        EMIT(&ctx, bx_lr());
+    else
+        EMIT_ChainJump(&ctx, ctx.tc_M68kCodePtr);
     
     uint32_t *_tmpptr = ctx.tc_CodePtr;
     RA_FreeARMRegister(&ctx, tmp2);
