@@ -110,10 +110,35 @@ uint32_t EMIT_BRA(struct TranslatorContext *ctx, uint16_t opcode)
 
 uint32_t EMIT_BSR(struct TranslatorContext *ctx, uint16_t opcode) __attribute__((alias("EMIT_BRA")));
 
+/*
+    Check if the Bcc at given location is the borrow branch of a DBcc extended to 32-bit counter:
+
+        dbcc Dn, L ; clr.w Dn ; subq.l #1, Dn ; bcc L
+
+    The preceding opcodes are fetched only if they reside in the same page as the Bcc itself.
+*/
+static int IsDBccBorrowBranch(uint16_t *bcc, intptr_t branch_target)
+{
+    if (((uintptr_t)bcc & 0xfff) < 8)
+        return 0;
+
+    const uint16_t subq = cache_read_16(ICACHE, (uintptr_t)&bcc[-1]);
+    const uint16_t clr = cache_read_16(ICACHE, (uintptr_t)&bcc[-2]);
+    const uint16_t dbcc = cache_read_16(ICACHE, (uintptr_t)&bcc[-4]);
+    const uint8_t reg = subq & 7;
+
+    if (subq != (0x5380 | reg) || clr != (0x4240 | reg) || (dbcc & 0xf0ff) != (0x50c8 | reg))
+        return 0;
+
+    /* Both branches must go to the same location */
+    return (intptr_t)&bcc[-3] + (int16_t)cache_read_16(ICACHE, (uintptr_t)&bcc[-3]) == branch_target;
+}
+
 uint32_t EMIT_Bcc(struct TranslatorContext *ctx, uint16_t opcode)
 {
     uint32_t *tmpptr;
     uint8_t m68k_condition = (opcode >> 8) & 15;
+    uint16_t *insn_ptr = ctx->tc_M68kCodePtr - 1;
     intptr_t branch_target = (intptr_t)ctx->tc_M68kCodePtr;
     intptr_t branch_offset = 0;
     int8_t local_pc_off = 2;
@@ -162,6 +187,10 @@ uint32_t EMIT_Bcc(struct TranslatorContext *ctx, uint16_t opcode)
     take_branch = 0;
 #endif
 #endif
+
+    /* The borrow branch of 32-bit DBcc is taken only once every 65536 iterations */
+    if (take_branch && m68k_condition == M_CC_CC && IsDBccBorrowBranch(insn_ptr, branch_target))
+        take_branch = 0;
 
     if (take_branch)
     {
