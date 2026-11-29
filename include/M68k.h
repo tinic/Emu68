@@ -118,6 +118,7 @@ struct M68KState
     uint32_t JIT_CONTROL2;
 
     volatile uint8_t * PPC_EE_FLAG;
+    uint32_t ST_EVICT, ST_BUMP, ST_VERIFY, ST_VFAIL, ST_LOOPS, ST_PAD; uint64_t ST_VBYTES; uint32_t ST_VKB;
 
     uint64_t JIT_EPOCH;
 };
