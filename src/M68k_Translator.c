@@ -43,6 +43,7 @@ static inline bool globalDisasm() {
 struct List ICache[EMU68_HASHSIZE];
 struct List LRU;
 static struct M68KLocalState *local_state;
+static int chain_test_irq;
 
 int32_t _pc_rel = 0;
 
@@ -277,25 +278,46 @@ void EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup)
     the translation time. Instead of going back to the main loop, the code branches directly
     to the unit linked in the chain slot. This is done only if the link was made in current
     epoch, no interrupt is pending and the break of JIT loop was not requested (x12
-    cleared). Otherwise the code returns to the main loop with address of the slot in x12,
+    cleared). The test for pending interrupt is omitted if the exit goes forward and the
+    unit has not branched backwards yet. Every loop in m68k code has to go backwards at
+    some point, so the test is still reached within a bounded number of instructions.
+    Otherwise the code returns to the main loop with address of the slot in x12,
     so that the main loop can link the slot with the unit it executes next.
 */
-static void EMIT_ChainJump(struct TranslatorContext *ctx, uint16_t *target)
+static void EMIT_ChainJump(struct TranslatorContext *ctx, uint16_t *target, int test_irq)
 {
-    EMIT(ctx,
-        cbz_64(12, 11),
-        ldr64_pcrel(0, 11),
-        ldr64_pcrel(1, 12),
-        mov_simd_to_reg(2, CTX_POINTER),
-        ldr64_offset(2, 3, __builtin_offsetof(struct M68KState, JIT_EPOCH)),
-        ldr64_offset(2, 2, __builtin_offsetof(struct M68KState, INT64)),
-        cmp64_reg(1, 3, LSL, 0),
-        ccmp64_reg(2, 31, 0, A64_CC_EQ),
-        b_cc(A64_CC_NE, 2),
-        br(0),
-        adr(12, 8),
-        bx_lr()
-    );
+    if (test_irq)
+    {
+        EMIT(ctx,
+            cbz_64(12, 11),
+            ldr64_pcrel(0, 11),
+            ldr64_pcrel(1, 12),
+            mov_simd_to_reg(2, CTX_POINTER),
+            ldr64_offset(2, 3, __builtin_offsetof(struct M68KState, JIT_EPOCH)),
+            ldr64_offset(2, 2, __builtin_offsetof(struct M68KState, INT64)),
+            cmp64_reg(1, 3, LSL, 0),
+            ccmp64_reg(2, 31, 0, A64_CC_EQ),
+            b_cc(A64_CC_NE, 2),
+            br(0),
+            adr(12, 8),
+            bx_lr()
+        );
+    }
+    else
+    {
+        EMIT(ctx,
+            cbz_64(12, 9),
+            ldr64_pcrel(0, 9),
+            ldr64_pcrel(1, 10),
+            mov_simd_to_reg(2, CTX_POINTER),
+            ldr64_offset(2, 3, __builtin_offsetof(struct M68KState, JIT_EPOCH)),
+            cmp64_reg(1, 3, LSL, 0),
+            b_cc(A64_CC_NE, 2),
+            br(0),
+            adr(12, 8),
+            bx_lr()
+        );
+    }
 
     struct ChainSlot *slot = (struct ChainSlot *)ctx->tc_CodePtr;
 
@@ -309,7 +331,7 @@ static void EMIT_ChainJump(struct TranslatorContext *ctx, uint16_t *target)
 void EMIT_ChainedExit(struct TranslatorContext *ctx, uint32_t insn_fixup, uint16_t *target)
 {
     EMIT_SyncContext(ctx, insn_fixup);
-    EMIT_ChainJump(ctx, target);
+    EMIT_ChainJump(ctx, target, chain_test_irq || target <= local_state[insn_count].mls_M68kPtr);
 }
 
 uint16_t * m68k_entry_point;
@@ -384,6 +406,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
     conditionals_count = 0;
 
     insn_count = 0;
+    chain_test_irq = 0;
 
     (void)prologue_size;
     (void)lr_is_saved;
@@ -557,6 +580,9 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 
         if (in_code > ctx.tc_M68kCodePtr)
         {
+            /* The unit went backwards, from now on all chained exits test for pending interrupt */
+            chain_test_irq = 1;
+
             if (last_rev_jump == ctx.tc_M68kCodePtr) {
                 if (--max_rev_jumps == 0) {
                     break;
@@ -635,7 +661,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
     if (break_loop || inner_loop)
         EMIT(&ctx, bx_lr());
     else
-        EMIT_ChainJump(&ctx, ctx.tc_M68kCodePtr);
+        EMIT_ChainJump(&ctx, ctx.tc_M68kCodePtr, 1);
     
     uint32_t *_tmpptr = ctx.tc_CodePtr;
     RA_FreeARMRegister(&ctx, tmp2);
