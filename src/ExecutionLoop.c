@@ -14,6 +14,7 @@
 
 #include "disasm.h"
 #include "RegisterMapping.h"
+#include "globals.h"
 
 #ifdef PISTORM_CLASSIC
 #define PS_PROTOCOL_IMPL
@@ -21,7 +22,6 @@
 #endif
 
 register uint64_t (*ARMCode)() __asm__("x12");
-extern uint32_t EPOCH;
 
 extern void M68K_RaiseTraceException(void);
 
@@ -52,6 +52,7 @@ static inline void setLastPC(uint32_t pc)
 }
 
 extern struct List ICache[EMU68_HASHSIZE];
+extern struct M68KState *__m68k_state;
 //void M68K_LoadContext(struct M68KState *ctx);
 //void M68K_SaveContext(struct M68KState *ctx);
 void M68K_PrintContext(struct M68KState *ctx);
@@ -164,6 +165,21 @@ static_assert((EMU68_LRU_WAY_COUNT * sizeof(struct Entry)) % 64 == 0,
 #define ADDR_2_SET(addr) (((addr) >> 2) % EMU68_LRU_SET_COUNT)
 #define ALLOC_MASK (((1ULL << EMU68_LRU_WAY_COUNT) - 1) << (sizeof(LRU.alloc[0]) * 8 - EMU68_LRU_WAY_COUNT))
 #define ALLOC_TOP_BIT (1ULL << (sizeof(LRU.alloc[0]) * 8 - 1))
+
+/*
+    Get the chain slot from the value left in x12 by a chained exit. Only slots of code
+    residing in the JIT cache can be linked.
+*/
+static inline struct ChainSlot *GetChainSlot(uintptr_t addr)
+{
+    const uintptr_t exec_bit = 0x0000001000000000ULL;
+    const uintptr_t offset = addr - ((uintptr_t)globals.m68k_jit_virt_base | exec_bit);
+
+    if (offset < __m68k_state->JIT_CACHE_TOTAL)
+        return (struct ChainSlot *)(addr & ~exec_bit);
+
+    return NULL;
+}
 
 static uint32_t* LRU_FindBlock(struct LRU *lru, uint32_t address)
 {
@@ -280,7 +296,7 @@ static uint32_t* FindUnitQuick(struct LRU *lru, struct List *icache, struct M68K
         uint64_t        mt_Key;             /*     1 x 8 bytes - match key, the two above combined */
     } u;
 
-    u.mt_Epoch = EPOCH;
+    u.mt_Epoch = ctx->JIT_EPOCH;
     u.mt_M68kAddress = PC;
 
     uint64_t key = u.mt_Key;
@@ -630,6 +646,8 @@ void JITLoop()
     struct M68KState *ctx = getCTX();
     struct List *cache = ICache;
     struct LRU* lru = &LRU;
+    struct ChainSlot *slot = NULL;
+    uint64_t slot_epoch = 0;
 
     while(1)
     {
@@ -664,8 +682,28 @@ void JITLoop()
             ARMCode = unit->mt_ARMEntryPoint;
         }
 
+        /*
+            Previous unit was left through a chained exit. If the epoch has not changed since then
+            (the unit with the slot still exists) and the exit leads here, link it with this unit.
+        */
+        if (slot != NULL && slot_epoch == ctx->JIT_EPOCH && slot->cs_M68kAddress == PC)
+        {
+            slot->cs_ARMEntry = (uintptr_t)ARMCode;
+            slot->cs_Epoch = slot_epoch;
+        }
+
+        uintptr_t entry = (uintptr_t)ARMCode;
+
         /* Call the code */
         ARMCode();
+
+        /* A chained exit which was not linked yet has left the address of its slot in x12 */
+        slot = NULL;
+        if ((uintptr_t)ARMCode != entry && ARMCode != NULL)
+        {
+            slot = GetChainSlot((uintptr_t)ARMCode);
+            slot_epoch = ctx->JIT_EPOCH;
+        }
 
         /* Check if any interrupts are pending, modify PC and stack if necessary */
         if (unlikely(ctx->INT64 != 0))
@@ -686,6 +724,10 @@ void JITLoopWithCRC32()
 {
     struct M68KState *ctx = getCTX();
     struct List *cache = ICache;
+
+    /* Every unit is verified before it is executed in this loop, no chaining is allowed */
+    ctx->JIT_EPOCH++;
+    LRU_InvalidateAll();
 
     while(1)
     {
