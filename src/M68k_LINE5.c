@@ -817,7 +817,6 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
             RA_FreeARMRegister(ctx, reg);
         }
 
-        uint16_t *no_branch_pc = ctx->tc_M68kCodePtr;
         ctx->tc_M68kCodePtr = (void *)((uintptr_t)bra_rel_ptr + branch_offset);
 
         uint32_t *exit_code_start = ctx->tc_CodePtr;
@@ -825,7 +824,7 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
         EMIT(ctx, add_immed(REG_PC, REG_PC, true_pc_addend));
 
         /* Insert local exit */
-        bool inner_loop = EMIT_LocalExit(ctx, 1, no_branch_pc);
+        EMIT_LocalExit(ctx, 1);
         uint32_t *exit_code_end = ctx->tc_CodePtr;
 
         /* Insert fixup location - if branch_1 is not NULL, insert double exit, otherwise single one */
@@ -837,7 +836,6 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
                 exit_code_end - branch_2,
                 branch_2_type,
                 exit_code_end - exit_code_start,
-                inner_loop,
                 INSN_TO_LE(MARKER_DOUBLE_EXIT)
             );
         }
@@ -846,7 +844,6 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
                 exit_code_end - branch_2,
                 branch_2_type,
                 exit_code_end - exit_code_start,
-                inner_loop,
                 INSN_TO_LE(MARKER_EXIT_BLOCK)
             );
         }

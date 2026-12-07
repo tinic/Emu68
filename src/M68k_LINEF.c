@@ -2428,7 +2428,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
         tmpptr = ctx->tc_CodePtr - 1;
 
         branch_target += branch_offset - local_pc_off;
-        uint16_t *other_pc;
 
         /* Insert the branch non-taken case here */
         if (!take_branch)
@@ -2454,8 +2453,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
                 EMIT_LoadImmediate(ctx, 0, local_pc_off_16);
                 EMIT(ctx, add_reg(REG_PC, REG_PC, 0, LSL, 0));
             }
-
-            other_pc = (uint16_t *)branch_target;
         }
         else
         {
@@ -2468,7 +2465,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
                 EMIT(ctx, add_reg(REG_PC, REG_PC, 0, LSL, 0));
             }
 
-            other_pc = ctx->tc_M68kCodePtr;
             ctx->tc_M68kCodePtr = (uint16_t *)branch_target;
         }
 
@@ -2514,7 +2510,7 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
             }
         }
         /* Insert local exit */
-        bool inner_loop = EMIT_LocalExit(ctx, 1, other_pc);
+        EMIT_LocalExit(ctx, 1);
         uint32_t *exit_code_end = ctx->tc_CodePtr;
 
         /* Insert fixup location */
@@ -2522,7 +2518,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
             exit_code_end - tmpptr,
             fixup_type,
             exit_code_end - exit_code_start,
-            inner_loop,
             INSN_TO_LE(MARKER_EXIT_BLOCK)
         );
         
@@ -2700,7 +2695,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
                 RA_FreeARMRegister(ctx, reg);
             }
 
-            uint16_t *other_pc = ctx->tc_M68kCodePtr;
             ctx->tc_M68kCodePtr = (void *)((uintptr_t)bra_rel_ptr + branch_offset);
 
             uint32_t *exit_code_start = ctx->tc_CodePtr;
@@ -2708,7 +2702,7 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
             EMIT(ctx, add_immed(REG_PC, REG_PC, true_pc_addend));
 
             /* Insert local exit */
-            bool inner_loop = EMIT_LocalExit(ctx, 1, other_pc);
+            EMIT_LocalExit(ctx, 1);
             uint32_t *exit_code_end = ctx->tc_CodePtr;
 
             /* Insert fixup location - if branch_1 is not NULL, insert double exit, otherwise single one */
@@ -2720,7 +2714,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
                     exit_code_end - branch_2,
                     branch_2_type,
                     exit_code_end - exit_code_start,
-                    inner_loop,
                     INSN_TO_LE(MARKER_DOUBLE_EXIT)
                 );
             }
@@ -2729,7 +2722,6 @@ uint32_t EMIT_FPU(struct TranslatorContext *ctx)
                     exit_code_end - branch_2,
                     branch_2_type,
                     exit_code_end - exit_code_start,
-                    inner_loop,
                     INSN_TO_LE(MARKER_EXIT_BLOCK)
                 );
             }
