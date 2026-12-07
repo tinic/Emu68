@@ -138,35 +138,42 @@ extern struct M68KState *__m68k_state;
 
 static inline uint32_t EmitINSN(struct TranslatorContext *ctx)
 {
-    uint16_t opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)ctx->tc_M68kCodePtr);
-    uint8_t group = opcode >> 12;
+    if (unlikely((uintptr_t)ctx->tc_M68kCodePtr & 1)) {
+        EMIT_FlushPC(ctx);
+        EMIT_Exception(ctx, VECTOR_ADDRESS_ERROR, 2, (uint32_t)(uintptr_t)(ctx->tc_M68kCodePtr));
+        EMIT(ctx, INSN_TO_LE(0xffffffff));
+        return 1;
+    } else {
+        uint16_t opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)ctx->tc_M68kCodePtr);
+        uint8_t group = opcode >> 12;
 
-    host_flags = 0;
-    if (globals.debug > 2)
-    {
-        EMIT(ctx,
-            hint(0),
-            mov_immed_u16(31, opcode, 0),
-            movk_immed_u16(31, ((uintptr_t)ctx->tc_M68kCodePtr) >> 16, 1),
-            movk_immed_u16(31, ((uintptr_t)ctx->tc_M68kCodePtr), 0)
-        );
-    }
-    if (globals.debug > 1)
-        EMIT(ctx, hint(1));
-
-    if ((__m68k_state->JIT_CONTROL2 & JC2F_CHIP_SLOWDOWN) && (uintptr_t)ctx->tc_M68kCodePtr < 0x200000)
-    {
-        static uint32_t counter;
-        const uint32_t repeat_every = 1 + ((__m68k_state->JIT_CONTROL2 >> JC2B_CHIP_SLOWDOWN_RATIO) & JC2_CHIP_SLOWDOWN_RATIO_MASK);
-        if (counter++ % repeat_every == 0)
+        host_flags = 0;
+        if (globals.debug > 2)
         {
-            int8_t off = 0;
-            EMIT_GetOffsetPC(ctx, &off);
-            EMIT(ctx, ldurh_offset(REG_PC, 0, off));
+            EMIT(ctx,
+                hint(0),
+                mov_immed_u16(31, opcode, 0),
+                movk_immed_u16(31, ((uintptr_t)ctx->tc_M68kCodePtr) >> 16, 1),
+                movk_immed_u16(31, ((uintptr_t)ctx->tc_M68kCodePtr), 0)
+            );
         }
-    }
+        if (globals.debug > 1)
+            EMIT(ctx, hint(1));
 
-    return line_array[group](ctx);
+        if ((__m68k_state->JIT_CONTROL2 & JC2F_CHIP_SLOWDOWN) && (uintptr_t)ctx->tc_M68kCodePtr < 0x200000)
+        {
+            static uint32_t counter;
+            const uint32_t repeat_every = 1 + ((__m68k_state->JIT_CONTROL2 >> JC2B_CHIP_SLOWDOWN_RATIO) & JC2_CHIP_SLOWDOWN_RATIO_MASK);
+            if (counter++ % repeat_every == 0)
+            {
+                int8_t off = 0;
+                EMIT_GetOffsetPC(ctx, &off);
+                EMIT(ctx, ldurh_offset(REG_PC, 0, off));
+            }
+        }
+
+        return line_array[group](ctx);
+    }
 }
 
 void __clear_cache(void *begin, void *end)
@@ -233,6 +240,62 @@ uint8_t reg_Load96;
 uint8_t reg_Save96;
 uint32_t val_FPIAR;
 
+bool EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup, uint16_t *pc)
+{
+    uint8_t cpuctx = 0xff;
+
+    /* Check if inner loop is an option */
+    bool inner_loop = ctx->tc_OrigM68kCodePtr == pc;
+
+    if (inner_loop) {
+        //kprintf("[JIT] Doing inner loop from local exit!\n");
+        cpuctx = RA_GetCTX(ctx);
+    }
+
+#if EMU68_INSN_COUNTER
+    EMIT(ctx, mov_simd_to_reg(0, CTX_INSN_COUNT));
+#endif
+
+    RA_StoreDirtyFPURegs(ctx);
+    RA_StoreDirtyM68kRegs(ctx);
+
+    EMIT_FlushPC(ctx);
+
+    RA_FlushCTX(ctx);
+    RA_StoreCC(ctx);
+    RA_StoreFPCR(ctx);
+    RA_StoreFPSR(ctx);
+    
+    if (inner_loop) {
+        EMIT(ctx, ldr64_offset(cpuctx, 1, __builtin_offsetof(struct M68KState, INT64)));
+    }
+    
+#if EMU68_INSN_COUNTER
+    EMIT(ctx,
+        add64_immed(0, 0, (insn_count + insn_fixup) & 0xfff),
+        mov_reg_to_simd(CTX_INSN_COUNT, 0)
+    );
+#else
+    (void)insn_fixup;
+#endif
+    if (val_FPIAR != 0xffffffff)
+    {
+        EMIT_LoadImmediate(ctx, 0, val_FPIAR);
+        EMIT(ctx, 
+            mov_reg_to_simd(REG_FPIAR, 0)
+        );
+    }
+
+    if (inner_loop)
+    {
+        EMIT(ctx, cbz_64(1, 0));
+    }
+
+    EMIT(ctx, bx_lr());
+
+    return inner_loop;
+}
+
 static void EMIT_SyncContext(struct TranslatorContext *ctx, uint32_t insn_fixup)
 {
 #if EMU68_INSN_COUNTER
@@ -265,7 +328,7 @@ static void EMIT_SyncContext(struct TranslatorContext *ctx, uint32_t insn_fixup)
     }
 }
 
-void EMIT_LocalExit(struct TranslatorContext *ctx, uint32_t insn_fixup)
+void EMIT_LocalExitNoLoop(struct TranslatorContext *ctx, uint32_t insn_fixup)
 {
     EMIT_SyncContext(ctx, insn_fixup);
 
@@ -306,10 +369,20 @@ static void EMIT_ChainJump(struct TranslatorContext *ctx, uint16_t *target)
     slot->cs_M68kAddress = (uint32_t)(uintptr_t)target;
 }
 
-void EMIT_ChainedExit(struct TranslatorContext *ctx, uint32_t insn_fixup, uint16_t *target)
+/*
+    Exit of the direction of a conditional branch which the translator does not follow. If it
+    leads to the start of this unit, it loops inside the unit as EMIT_LocalExit does and needs
+    no chain slot. Returns true in that case, the caller passes it on with the exit block.
+*/
+bool EMIT_ChainedExit(struct TranslatorContext *ctx, uint32_t insn_fixup, uint16_t *target)
 {
+    if (ctx->tc_OrigM68kCodePtr == target)
+        return EMIT_LocalExit(ctx, insn_fixup, target);
+
     EMIT_SyncContext(ctx, insn_fixup);
     EMIT_ChainJump(ctx, target);
+
+    return false;
 }
 
 uint16_t * m68k_entry_point;
@@ -326,7 +399,6 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 {
     struct List exitList;
     m68k_entry_point = M68kCodePtr;
-    uint16_t *orig_m68kcodeptr = M68kCodePtr;
     uintptr_t hash = (uintptr_t)M68kCodePtr;
     int var_EMU68_MAX_LOOP_COUNT = (__m68k_state->JIT_CONTROL >> JCCB_LOOP_COUNT) & JCCB_LOOP_COUNT_MASK;
     if (var_EMU68_MAX_LOOP_COUNT == 0)
@@ -340,6 +412,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
     ctx.tc_CodePtr = arm_start;
     ctx.tc_CodeStart = arm_start;
     ctx.tc_CodeEnd = arm_end;
+    ctx.tc_OrigM68kCodePtr = M68kCodePtr;
     ctx.tc_M68kCodePtr = M68kCodePtr;
     ctx.tc_M68kCodeStart = M68kCodePtr;
 
@@ -462,8 +535,9 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
         {
             struct ExitBlock *eb;
             
-            ctx.tc_CodePtr -= 4;
+            ctx.tc_CodePtr -= 5;
             
+            bool inner_loop = ctx.tc_CodePtr[3];
             uint32_t insn_count = ctx.tc_CodePtr[2];
             uint32_t fixup_type = ctx.tc_CodePtr[1];
             uint32_t fixup_target = ctx.tc_CodePtr[0];
@@ -472,6 +546,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 
             eb->eb_Type = MARKER_EXIT_BLOCK;
             eb->eb_InstructionCount = insn_count;
+            eb->eb_LoopFixup = inner_loop;
             eb->eb_FixupType = fixup_type;
             eb->eb_FixupLocation = ctx.tc_CodePtr - fixup_target;
 
@@ -487,8 +562,9 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
         {
             struct DoubleExitBlock *eb;
 
-            ctx.tc_CodePtr -= 6;
+            ctx.tc_CodePtr -= 7;
 
+            bool inner_loop = ctx.tc_CodePtr[5];
             uint32_t insn_count = ctx.tc_CodePtr[4];
             uint32_t fixup2_type = ctx.tc_CodePtr[3];
             uint32_t fixup2_target = ctx.tc_CodePtr[2];
@@ -499,6 +575,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 
             eb->eb_Type = MARKER_DOUBLE_EXIT;
             eb->eb_InstructionCount = insn_count;
+            eb->eb_LoopFixup = inner_loop;
             eb->eb_Fixup1Type = fixup1_type;
             eb->eb_Fixup1Location = ctx.tc_CodePtr - fixup1_target;
             eb->eb_Fixup2Type = fixup2_type;
@@ -536,7 +613,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 
             if (!local_branch_done)
             {
-                EMIT_LocalExit(&ctx, 0);
+                EMIT_LocalExitNoLoop(&ctx, 0);
             }
             int distance = ctx.tc_CodePtr - tmpptr;
 
@@ -568,7 +645,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
             }
         }
 
-        if (!break_loop && (orig_m68kcodeptr == ctx.tc_M68kCodePtr))
+        if (!break_loop && (ctx.tc_OrigM68kCodePtr == ctx.tc_M68kCodePtr))
         {
             inner_loop = TRUE;
 
@@ -588,7 +665,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
         }
     }
 
-    if (orig_m68kcodeptr != ctx.tc_M68kCodePtr) inner_loop = FALSE;
+    if (ctx.tc_OrigM68kCodePtr != ctx.tc_M68kCodePtr) inner_loop = FALSE;
 
     uint32_t *out_code = ctx.tc_CodePtr;
     uint32_t *tmpptr = ctx.tc_CodePtr;
@@ -673,6 +750,10 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
                 EMIT(&ctx, eb2->eb_ARMCode[i]);
             }
 
+            if (eb2->eb_LoopFixup) {
+                ctx.tc_CodePtr[-2] |= LE32(((ctx.tc_CodeStart - ctx.tc_CodePtr + 2) & 0x7ffff) << 5);
+            }
+
             switch (eb2->eb_Fixup1Type)
             {
                 case FIXUP_BCC:
@@ -720,6 +801,10 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
             for (unsigned i = 0; i < eb->eb_InstructionCount; i++)
             {
                 EMIT(&ctx, eb->eb_ARMCode[i]);
+            }
+
+            if (eb->eb_LoopFixup) {
+                ctx.tc_CodePtr[-2] |= LE32(((ctx.tc_CodeStart - ctx.tc_CodePtr + 2) & 0x7ffff) << 5);
             }
 
             switch (eb->eb_FixupType)
@@ -856,7 +941,7 @@ struct M68KTranslationUnit *M68K_VerifyUnit(struct M68KTranslationUnit *unit)
         */
         uint32_t fp = 0;
 
-        if (unit->mt_M68kHigh - unit->mt_M68kLow > 8) {
+        if (unit->mt_M68kHigh - unit->mt_M68kAddress > 8) {
             fp = cache_read_32(ICACHE, unit->mt_M68kAddress) ^ cache_read_32(ICACHE, unit->mt_M68kAddress + 4);
         } else {
             fp = unit->mt_Fingerprint;
@@ -1111,7 +1196,9 @@ void M68K_InitializeCache()
     kprintf("[ICache] Setting up ICache\n");
 
 //    temporary_arm_code = tlsf_malloc(jit_tlsf, (JCCB_INSN_DEPTH_MASK + 1) * 16 * 64);
-    __m68k_state->JIT_CACHE_FREE = tlsf_get_free_size(jit_tlsf);
+    /* M68K_StartEmu() calls this before it sets __m68k_state (and sets JIT_CACHE_FREE itself right after) */
+    if (__m68k_state)
+        __m68k_state->JIT_CACHE_FREE = tlsf_get_free_size(jit_tlsf);
 //    kprintf("[ICache] Temporary code at %p\n", temporary_arm_code);
     local_state = tlsf_malloc(tlsf, sizeof(struct M68KLocalState)*(JCCB_INSN_DEPTH_MASK + 1)*2);
     kprintf("[ICache] ICache array at %p\n", ICache);
